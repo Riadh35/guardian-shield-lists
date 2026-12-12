@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "createdAt": "2026-12-12T04:16:42.782Z",
+  "signed": true,
+  "files": {
+    "dangerous-domains": {
+      "entries": 393030,
+      "bytes": 3144260,
+      "sha256": "2f7794b9614285c5338b7d475a3cb57a31b903b53aad665606d66fa0bd822495"
+    },
+    "dangerous-urls": {
+      "entries": 4583,
+      "bytes": 36684,
+      "sha256": "7df8697b8672f5e53a25ee8003b99cc8b392e47fd2219309d7f6f14b19d39297"
+    },
+    "popular-domains": {
+      "entries": 80404,
+      "bytes": 643252,
+      "sha256": "3473be9bd3afbe695935356ec4eef1525ded0f231e812052bb5d16e7d33f9d42"
+    }
+  }
+}
