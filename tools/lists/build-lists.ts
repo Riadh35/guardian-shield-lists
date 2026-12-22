@@ -64,6 +64,41 @@ function validateSource(buf: Buffer, file: string): Buffer {
   return buf;
 }
 
+// Le fournisseur répartit désormais chaque flux dans des fichiers numérotés.
+// Figer une même révision pour les deux flux et dédupliquer le manifeste.
+let revision: Promise<string> | undefined;
+async function githubBytes(url: string): Promise<Buffer> {
+  const response = await fetch(url, { signal: AbortSignal.timeout(45000) });
+  if (!response.ok) throw new Error(`${url} HTTP ${response.status}`);
+  return Buffer.from(await response.arrayBuffer());
+}
+
+async function githubFeed(file: string): Promise<Buffer> {
+  const repo = 'Phishing-Database/Phishing.Database';
+  revision ??= githubBytes(`https://api.github.com/repos/${repo}/commits/master`)
+    .then(data => {
+      const sha = JSON.parse(data.toString()).sha;
+      if (!/^[a-f0-9]{40}$/.test(sha)) throw new Error('Révision GitHub invalide');
+      return sha;
+    }).catch(error => { revision = undefined; throw error; });
+  const sha = await revision;
+  const base = file === 'pdb-links.txt' ? 'phishing-links-ACTIVE' : 'phishing-domains-ACTIVE';
+  const root = `https://raw.githubusercontent.com/${repo}/${sha}/${base}/`;
+  const manifest = await githubBytes(root + base + '.manifest.txt');
+  const names = [...new Set(manifest.toString().trim().split(/\s+/))];
+  if (!names.length || names.length > 50 || names.some((n, i) => n !== base + (i + 1) + '.txt')) {
+    throw new Error('Manifeste incomplet ou inattendu : ' + base);
+  }
+  const chunks: Buffer[] = [];
+  for (const name of names) {
+    const part = await githubBytes(root + name);
+    if (!part.length || /^\s*</.test(part.subarray(0, 100).toString())) throw new Error('Fragment invalide : ' + name);
+    chunks.push(part, Buffer.from('\n'));
+  }
+  console.log(`${base} : ${names.length} fragment(s), révision ${sha}`);
+  return Buffer.concat(chunks);
+}
+
 async function fetchCached(url: string, file: string): Promise<Buffer> {
   const path = join(CACHE, file);
   if (process.env.GW_OFFLINE === '1') return validateSource(readFileSync(path), file);
@@ -77,30 +112,35 @@ async function fetchCached(url: string, file: string): Promise<Buffer> {
   for (const [i, endpoint] of [url, url, pdb ? url : api].entries()) {
     if (i) await new Promise(resolve => setTimeout(resolve, 2000 * i));
     try {
-      const res = await fetch(endpoint, {
-        signal: AbortSignal.timeout(45000),
-        headers: { Accept: endpoint === api ? 'application/vnd.github.raw+json' : '*/*' },
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const buf = validateSource(Buffer.from(await res.arrayBuffer()), file);
-      if (pdb) {
-        const name = source.pathname.split('/').pop()!;
-        const checksum = await fetch('https://raw.githubusercontent.com/Phishing-Database/checksums/master/' + name + '.sha256', {
-          signal: AbortSignal.timeout(15000),
+      let buf: Buffer;
+      if (pdb && i < 2) {
+        buf = validateSource(await githubFeed(file), file);
+      } else {
+        const res = await fetch(endpoint, {
+          signal: AbortSignal.timeout(45000),
+          headers: { Accept: endpoint === api ? 'application/vnd.github.raw+json' : '*/*' },
         });
-        if (!checksum.ok) throw new Error('Empreinte HTTP ' + checksum.status);
-        const expected = (await checksum.text()).trim().split(/\s+/)[0];
-        if (createHash('sha256').update(buf).digest('hex') !== expected) {
-          throw new Error('Empreinte SHA-256 différente de celle du fournisseur');
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        buf = validateSource(Buffer.from(await res.arrayBuffer()), file);
+        if (pdb) {
+          const name = source.pathname.split('/').pop()!;
+          const checksum = await fetch('https://raw.githubusercontent.com/Phishing-Database/checksums/master/' + name + '.sha256', {
+            signal: AbortSignal.timeout(15000),
+          });
+          if (!checksum.ok) throw new Error('Empreinte HTTP ' + checksum.status);
+          const expected = (await checksum.text()).trim().split(/\s+/)[0];
+          if (createHash('sha256').update(buf).digest('hex') !== expected) {
+            throw new Error('Empreinte SHA-256 différente de celle du fournisseur');
+          }
+          console.log(name + ' : SHA-256 conforme');
         }
-        console.log(name + ' : SHA-256 conforme');
       }
       mkdirSync(CACHE, { recursive: true });
       writeFileSync(path, buf);
       return buf;
     } catch (err) {
       const cause = err instanceof Error && err.cause ? ' ' + String(err.cause) : '';
-      errors.push(`${endpoint} : ${String(err)}${cause}`);
+      errors.push(`${pdb && i < 2 ? 'GitHub fragments' : endpoint} : ${String(err)}${cause}`);
       console.warn(`! ${file} essai ${i + 1}/3 : ${errors[i]}`);
     }
   }
