@@ -16,7 +16,7 @@
  */
 import { pathToFileURL } from 'node:url';
 import { createHash, createPrivateKey, sign } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, statSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import { isOfficial } from '../../src/engine/brands.ts';
@@ -52,24 +52,54 @@ const argOf = (name: string, def: string): string => {
 const OUT = argOf('--out', 'dist-lists');
 const CACHE = argOf('--cache', '.work');
 
+const MAX_CACHE_AGE = 24 * 60 * 60 * 1000;
+
+function validateSource(buf: Buffer, file: string): Buffer {
+  if (buf.length < 1000) throw new Error('fichier anormalement petit');
+  const data = file.endsWith('.gz') ? gunzipSync(buf) : buf;
+  const sample = data.subarray(0, 65536).toString('utf8');
+  const pattern = file.endsWith('.gz') ? /^https?:\/\/[^,\s]+,\d+/m
+    : file === 'pdb-domains.txt' ? /^[a-z0-9_.-]+\.[a-z0-9-]+\r?$/im
+    : /^https?:\/\/\S+/m;
+  if (/^\s*</.test(sample) || !pattern.test(sample)) throw new Error('format de source inattendu');
+  return buf;
+}
+
 async function fetchCached(url: string, file: string): Promise<Buffer> {
   const path = join(CACHE, file);
-  if (process.env.GW_OFFLINE === '1' && existsSync(path)) return readFileSync(path);
-  try {
-    const res = await fetch(url);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const buf = Buffer.from(await res.arrayBuffer());
-    if (buf.length < 1000) throw new Error('fichier anormalement petit');
-    mkdirSync(CACHE, { recursive: true });
-    writeFileSync(path, buf);
-    return buf;
-  } catch (err) {
-    if (existsSync(path)) {
-      console.warn(`! ${url} indisponible (${String(err)}), utilisation du cache`);
-      return readFileSync(path);
+  if (process.env.GW_OFFLINE === '1') return validateSource(readFileSync(path), file);
+
+  // Dernier essai via l'API GitHub, même dépôt, même branche et même fichier.
+  const [, owner, repo, ref, ...parts] = new URL(url).pathname.split('/');
+  const api = `https://api.github.com/repos/${owner}/${repo}/contents/${parts.join('/')}?ref=${ref}`;
+  const errors: string[] = [];
+  for (const [i, endpoint] of [url, url, api].entries()) {
+    if (i) await new Promise(resolve => setTimeout(resolve, 2000 * i));
+    try {
+      const res = await fetch(endpoint, {
+        signal: AbortSignal.timeout(45000),
+        headers: { Accept: 'application/vnd.github.raw+json' },
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const buf = validateSource(Buffer.from(await res.arrayBuffer()), file);
+      mkdirSync(CACHE, { recursive: true });
+      writeFileSync(path, buf);
+      return buf;
+    } catch (err) {
+      const cause = err instanceof Error && err.cause ? ' ' + String(err.cause) : '';
+      errors.push(`${endpoint} : ${String(err)}${cause}`);
+      console.warn(`! ${file} essai ${i + 1}/3 : ${errors[i]}`);
     }
-    throw new Error(`Source indisponible et pas de cache : ${url}`);
   }
+  if (existsSync(path)) {
+    const age = Date.now() - statSync(path).mtimeMs;
+    if (age >= 0 && age < MAX_CACHE_AGE) {
+      const buf = validateSource(readFileSync(path), file);
+      console.warn(`::warning::${file} : cache de ${Math.floor(age / 60000)} minutes utilisé`);
+      return buf;
+    }
+  }
+  throw new Error(`${file} : aucun cache valide de moins de 24 h. ${errors.join(' | ')}`);
 }
 
 const clean = (s: string): string => s.trim().toLowerCase().replace(/^www\./, '').replace(/\.$/, '');
