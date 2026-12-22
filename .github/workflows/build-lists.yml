@@ -25,15 +25,33 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci --omit=dev
+      - name: Restaurer les sources validées
+        uses: actions/cache/restore@v4
+        with:
+          path: .work
+          key: gw-feeds-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: gw-feeds-v1-
       - name: Construire les listes
         env:
           GW_LIST_SIGNING_KEY: ${{ secrets.GW_LIST_SIGNING_KEY }}
         run: node --experimental-strip-types tools/lists/build-lists.ts --out out
       - name: Récupérer la publication précédente
-        run: git fetch origin lists && git worktree add prev origin/lists || mkdir -p prev
+        run: git fetch origin lists && git worktree add --detach prev origin/lists && test -s prev/manifest.json
       - name: Garde-fous (taille, changement)
         id: guard
         run: node --experimental-strip-types tools/lists/guard.ts prev/manifest.json out/manifest.json
+      - name: Vérifier les signatures et les trois listes
+        run: |
+          node -e "if (require('./out/manifest.json').signed !== true) process.exit(1)"
+          for list in dangerous-domains dangerous-urls popular-domains; do
+            test -s "out/$list.gwl"
+            test -s "out/$list.gwl.sig"
+          done
+      - name: Sauvegarder les sources après validation
+        uses: actions/cache/save@v4
+        with:
+          path: .work
+          key: gw-feeds-v1-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Publier dans la branche « lists »
         if: steps.guard.outputs.publish == 'true'
         run: |
@@ -44,4 +62,4 @@ jobs:
           cp out/* .
           git add *.gwl *.sig manifest.json
           git commit -m "Listes du $(date -u +%Y-%m-%dT%H:%MZ)"
-          git push -f origin lists-new:lists
+          git push --force-with-lease=refs/heads/lists:$(git rev-parse origin/lists) origin lists-new:lists
