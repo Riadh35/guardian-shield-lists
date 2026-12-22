@@ -256,11 +256,28 @@ async function main(): Promise<void> {
   const fresh = ph.toString('utf8').split('\n').map((x) => x.trim()).filter((x) => x.startsWith('http'));
   const freshHosts = fresh.map((u) => { try { return new URL(u).hostname; } catch { return ''; } }).filter(Boolean);
   console.log(`phishunt : ${fresh.length} adresses récentes`);
-  const { sets, stats } = buildFromRaw(
+  let { sets, stats } = buildFromRaw(
     `${d.toString('utf8')}\n${freshHosts.join('\n')}`,
     `${l.toString('utf8')}\n${fresh.join('\n')}`,
     gunzipSync(c).toString('utf8'),
   );
+  // Migration du 21/12/2026 : la nouvelle liste active ne couvre qu'une
+  // fraction des 4 583 URL précédentes. Compléter uniquement les URL, sans
+  // toucher aux domaines ni au seuil du garde-fou, jusqu'au retour du volume.
+  if (stats.dangerousUrls < 4583 / 2 && process.env.GW_OFFLINE !== '1') {
+    const baseline = await fetchCached(
+      'https://raw.githubusercontent.com/Phishing-Database/Phishing.Database/e4ed77ad6d5f9ff6039cc957ca50cc636ad2c44d/phishing-links-ACTIVE.txt',
+      'pdb-links-20261221.txt',
+    );
+    const blob = createHash('sha1').update('blob ' + baseline.length + '\0').update(baseline).digest('hex');
+    if (blob !== '89ef8587a7678e51ec591a12b23b247b02601dec') throw new Error('Base historique inattendue');
+    console.warn(`::warning::${stats.dangerousUrls} URL actuelles : complément historique du 21/12/2026 utilisé`);
+    ({ sets, stats } = buildFromRaw(
+      `${d.toString('utf8')}\n${freshHosts.join('\n')}`,
+      `${l.toString('utf8')}\n${fresh.join('\n')}\n${baseline.toString('utf8')}`,
+      gunzipSync(c).toString('utf8'),
+    ));
+  }
   mkdirSync(OUT, { recursive: true });
   const key = process.env.GW_LIST_SIGNING_KEY
     ? createPrivateKey({ key: Buffer.from(process.env.GW_LIST_SIGNING_KEY, 'base64'), format: 'der', type: 'pkcs8' })
