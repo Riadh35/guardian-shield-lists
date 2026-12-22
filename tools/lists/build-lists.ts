@@ -26,11 +26,10 @@ import { userContentPlatformOf } from '../../src/engine/platforms.ts';
 import { parseUrl, registrableDomain } from '../../src/engine/url.ts';
 
 const SOURCES = {
-  pdbDomains: 'https://raw.githubusercontent.com/Phishing-Database/Phishing.Database/master/phishing-domains-ACTIVE.txt',
-  pdbLinks: 'https://raw.githubusercontent.com/Phishing-Database/Phishing.Database/master/phishing-links-ACTIVE.txt',
+  pdbDomains: 'https://phish.co.za/latest/phishing-domains-ACTIVE.txt',
+  pdbLinks: 'https://phish.co.za/latest/phishing-links-ACTIVE.txt',
   crux: 'https://raw.githubusercontent.com/zakird/crux-top-lists/main/data/global/current.csv.gz',
-  // phishunt.io (CC0 1.0) : phishing des dernières 24 h, mis à jour toutes les heures. Ajouté en Phase 4,
-  // car Phishing.Database n'est plus mis à jour depuis le 2 octobre 2026.
+  // phishunt.io (CC0 1.0) : phishing des dernières 24 h, mis à jour toutes les heures.
   phishunt: 'https://raw.githubusercontent.com/0xDanielLopez/phishunt-feed/main/feed.txt',
 } as const;
 
@@ -69,19 +68,33 @@ async function fetchCached(url: string, file: string): Promise<Buffer> {
   const path = join(CACHE, file);
   if (process.env.GW_OFFLINE === '1') return validateSource(readFileSync(path), file);
 
+  const source = new URL(url);
+  const pdb = source.hostname === 'phish.co.za';
   // Dernier essai via l'API GitHub, même dépôt, même branche et même fichier.
-  const [, owner, repo, ref, ...parts] = new URL(url).pathname.split('/');
+  const [, owner, repo, ref, ...parts] = source.pathname.split('/');
   const api = `https://api.github.com/repos/${owner}/${repo}/contents/${parts.join('/')}?ref=${ref}`;
   const errors: string[] = [];
-  for (const [i, endpoint] of [url, url, api].entries()) {
+  for (const [i, endpoint] of [url, url, pdb ? url : api].entries()) {
     if (i) await new Promise(resolve => setTimeout(resolve, 2000 * i));
     try {
       const res = await fetch(endpoint, {
         signal: AbortSignal.timeout(45000),
-        headers: { Accept: 'application/vnd.github.raw+json' },
+        headers: { Accept: endpoint === api ? 'application/vnd.github.raw+json' : '*/*' },
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const buf = validateSource(Buffer.from(await res.arrayBuffer()), file);
+      if (pdb) {
+        const name = source.pathname.split('/').pop()!;
+        const checksum = await fetch('https://raw.githubusercontent.com/Phishing-Database/checksums/master/' + name + '.sha256', {
+          signal: AbortSignal.timeout(15000),
+        });
+        if (!checksum.ok) throw new Error('Empreinte HTTP ' + checksum.status);
+        const expected = (await checksum.text()).trim().split(/\s+/)[0];
+        if (createHash('sha256').update(buf).digest('hex') !== expected) {
+          throw new Error('Empreinte SHA-256 différente de celle du fournisseur');
+        }
+        console.log(name + ' : SHA-256 conforme');
+      }
       mkdirSync(CACHE, { recursive: true });
       writeFileSync(path, buf);
       return buf;
